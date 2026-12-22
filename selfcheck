@@ -1,0 +1,267 @@
+# 交接记录:内核驱动改动的通用验证环境与流程(静态检查 + fake-GPU QEMU 动态冒烟)
+
+## 0. 目的与适用范围
+
+**适用对象**:任何内核态驱动 patch(不限于某次改动、某个模块)。
+
+**目标**:在**没有完整硬件 / 完整 QEMU** 的外围环境里,用「Level 1 静态检查 + Level 2 fake-GPU QEMU 动态冒烟」在提交前拦掉**纯软件类**缺陷,减少内网完整 QEMU 的往返轮次。
+
+**覆盖范围(fake-GPU 能验)**:
+- 锁 / 并发 / 死锁(ABBA、持锁调用链、IRQ 上下文误用)
+- 引用计数失衡、资源记账泄漏
+- 生命周期 / UAF / double-free / 双 teardown
+- 错误路径不对称、部分初始化清理
+- 边界 / 整数 / 用户态拷贝校验
+- 驱动 load/unload/ioctl 纯软件状态机
+
+**不覆盖(留给内网完整 QEMU / 真机)**:
+- 硬件时序竞态、真实 DMA / 中断
+- 真实 device page fault / 页面迁移
+- 设备特有行为、性能 / 功耗、渲染/计算正确性
+
+---
+
+## 1. 环境搭建(模板)
+
+### 1.1 组件清单
+| 组件 | 作用 |
+|---|---|
+| 源码树 + 内核源码树 + 交叉工具链 | 能真实编译出 `.ko`(0 error/0 warning) |
+| 静态分析器 | sparse / smatch / coccinelle / semgrep / clang-tidy / clang static analyzer / cppcheck |
+| fake-GPU QEMU | 能加载**同一份**驱动 `.ko`,跑 ioctl / 纯软件路径 |
+| 调试内核 | lockdep / KASAN / KFENCE / kmemleak / DEBUG_* 等(见 §4.1) |
+| 测试 harness | load/unload、ioctl 正常/错误/并发、错误注入、资源记账读取 |
+| 观测通道 | dmesg、debugfs/sysfs 记账节点、`/proc/slabinfo`、kmemleak |
+
+### 1.2 占位符(按实际环境填写)
+```
+RELEASE=<release 根目录>
+DRIVER=<驱动源码目录>
+KO=<构建出的 .ko 路径>
+KSRC=<内核源码树>
+QEMU_PORT=<测试 QEMU 端口>
+SSH_USER=<用户>  SSH_PASS=<密码>
+INSMOD_SCRIPT=<驱动加载脚本>
+GUEST_SHARE=<9p/共享挂载点>
+ACCOUNT_NODE=<资源记账节点,如 vram/mm 统计>
+```
+
+### 1.3 通用硬约束
+- **不碰共享/他人的 QEMU 实例**(只操作分配给自己的测试端口)。
+- 若用密码认证,SSH **不要加 `-o BatchMode=yes`**。
+- 测试运行中**不要 kill/restart batch**,除非明确要求。
+- leak 判定优先读**资源记账节点**;dmesg 主要用于崩溃签名定位。
+- 整组测试启动前设 per-test timeout(建议 2× baseline,min 30s)并对齐框架超时。
+
+### 1.4 参考实例(本次环境,仅供对照,勿硬编码)
+```
+RELEASE=/GPU_SW/shuai/release/9.0.x_dev_1214796_VCC2_dev1203_1538783_*
+DRIVER=<RELEASE>/driver/drm_kmd/vsigpu
+KO=<RELEASE>/driver/build/sdk/drivers/galcore_drm.ko
+QEMU_PORT=18239(dev 端口 8239/2858 禁止触碰)
+INSMOD_SCRIPT=/home/ubuser/workspace/insmod_md.sh
+GUEST_SHARE=/GPU_SW(host/guest 同路径)
+ACCOUNT_NODE=/sys/kernel/debug/dri/1/galcore_vram_mm
+```
+
+---
+
+## 2. 通用不变量与缺陷类别(检查清单)
+
+每条 patch 必须逐条对照;建议输出「类别 × 站点 × 证明」表。
+
+| 类别 | 要检查什么 | 典型缺陷 |
+|---|---|---|
+| **锁序 / 死锁** | 全局锁层级表;禁止反向嵌套;持锁调用链;IRQ 上下文用 `_irqsave` | ABBA、持锁调反向锁、sleep-in-atomic |
+| **引用计数** | kref/refcount 平衡;溢出/下溢;`get_unless_zero` 语义 | 非平衡 ref/unref、下溢、双 put |
+| **生命周期 / UAF** | 谁分配/释放/访问/失效;并发释放保护(kref/RCU/锁) | free 后使用、TOCTOU、RCU 宽限期不足 |
+| **Teardown / 清理** | 单主销毁;部分初始化回滚;`goto` unwind 对称 | 双 teardown、半初始化泄漏 |
+| **资源管理** | 每类 alloc/acquire 在所有退出路径配对 release | kmalloc/kfree、dma_alloc/free、ioremap/iounmap、get/put、clk/pm_runtime、ida/idr、mutex init/destroy |
+| **并发角色** | 枚举 process/softirq/tasklet/workqueue/timer/IRQ/mmu_notifier/fault | 漏锁、happens-before 缺失、屏障缺失 |
+| **边界 / 整数** | 缓冲区大小、数组下标、整数溢出、符号性、`copy_from_user` 校验 | 越界、溢出、未校验用户指针 |
+| **API 契约** | 返回值检查、错误码、NULL 检查、`__user` 标注、字节序 | 忽略错误返回、错误码混用 |
+| **内存序** | `READ_ONCE/WRITE_ONCE`、`smp_*mb`、atomic | 数据竞争、乱序 |
+| **电源 / 热插拔** | probe/remove 顺序、suspend/resume | 卸载后访问、resume 状态不一致 |
+
+> 要求:patch 必须附「不变量 × 站点 × 证明」表,而不是只给 diff。
+
+---
+
+## 3. Level 1:静态检查流水线
+
+### 3.1 `preflight.sh` 模板(必须真实执行并贴输出)
+
+```bash
+#!/usr/bin/env bash
+set -uo pipefail
+DRIVER="${DRIVER:?}"; KSRC="${KSRC:?}"
+OUT=/tmp/preflight; mkdir -p "$OUT"
+
+echo "====== [1] 编译 (0 error / 0 warning) ======"
+make -C "$KSRC" M="$DRIVER" W=1 modules 2>&1 | tee "$OUT/build.log"
+rc=${PIPESTATUS[0]}; [ $rc -eq 0 ] || { echo "BUILD FAIL"; exit 1; }
+grep -iE "warning:|error:" "$OUT/build.log" && echo "WARNINGS FOUND" || echo "clean"
+
+echo "====== [2] sparse ======"
+make -C "$KSRC" M="$DRIVER" C=2 CHECK=sparse 2>&1 | tee "$OUT/sparse.log"
+
+echo "====== [3] smatch ======"
+command -v smatch >/dev/null && \
+  make -C "$KSRC" M="$DRIVER" C=2 CHECK=smatch 2>&1 | tee "$OUT/smatch.log" || echo "smatch N/A"
+
+echo "====== [4] semgrep / coccinelle 自定义规则 ======"
+command -v semgrep >/dev/null && \
+  semgrep --config rules/ "$DRIVER" 2>&1 | tee "$OUT/semgrep.log" || echo "semgrep N/A"
+
+echo "====== [5] clang-tidy / clang static analyzer(可选) ======"
+command -v clang-tidy >/dev/null && \
+  clang-tidy -p "$OUT" "$DRIVER"/*.c 2>&1 | tee "$OUT/tidy.log" || echo "clang-tidy N/A"
+
+echo "====== [6] 不变量专项脚本 ======"
+./scripts/check_invariants.sh "$DRIVER" 2>&1 | tee "$OUT/invariants.log"
+```
+
+### 3.2 通用自定义规则(把历史坑固化成静态规则)
+- **ref/unref 平衡**:找出 `*_get`/`*_put`、`*_ref`/`*_unref` 不成对的路径。
+- **锁嵌套**:`mutex_lock(A)` 作用域内出现 `mutex_lock(B)` 且违反层级表。
+- **free 后使用**:`kfree`/`*_free` 之后解引用同一对象。
+- **kref 误用**:`kref_get_unless_zero` 之前已解引用受保护对象。
+- **持锁调用链**:敏感函数被持锁调用(对照锁层级表)。
+- **错误路径**:`goto` 标签缺失配对 release。
+- **用户态拷贝**:`copy_from_user` 后未校验长度/返回值。
+
+### 3.3 通过门槛
+- [ ] 编译 0 error / 0 warning
+- [ ] sparse / smatch / semgrep 无**新增**告警
+- [ ] 每条不变量有站点枚举 + 证明
+- [ ] 全调用图 + 并发角色已列出
+
+---
+
+## 4. Level 2:fake-GPU QEMU 动态冒烟
+
+### 4.1 内核配置(最大杠杆,缺一不可)
+```
+CONFIG_PROVE_LOCKING=y        # lockdep:自动抓 ABBA / 锁序 / 持锁调用链
+CONFIG_DEBUG_LOCK_ALLOC=y
+CONFIG_PROVE_RCU=y
+CONFIG_KASAN=y                # 或 CONFIG_KFENCE=y(更轻)
+CONFIG_DEBUG_OBJECTS=y
+CONFIG_REFCOUNT_FULL=y
+CONFIG_DEBUG_LIST=y
+CONFIG_DEBUG_MUTEXES=y
+CONFIG_DEBUG_SPINLOCK=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_DEBUG_KMEMLEAK=y       # 通用内存泄漏检测
+CONFIG_FAULT_INJECTION=y      # 错误路径注入(fail_function / fail_page_alloc)
+```
+启动参数可加:`slub_debug=FZPU`(抓 double-free / 越界)。
+
+> 没有 lockdep + KASAN/KFENCE + kmemleak,很多 bug 会静默通过 → 假阴性。
+
+### 4.2 前提:必须跑同一套被测路径
+- fake-GPU 可以没有真实渲染/计算,但**被测驱动的核心状态机(分配/记账/teardown/ioctl 分发)必须是同一份 `.ko`**。
+- **禁止 stub 掉出问题的函数**(否则跑了等于没跑)。
+
+### 4.3 Harness 设计(通用骨架)
+
+```bash
+# 在 guest 内执行
+for i in $(seq 1 20); do
+  insmod "$KO"                                  # 或 INSMOUNT_SCRIPT
+  ./test_ioctl --normal                         # 正常路径
+  ./test_ioctl --invalid-args                    # 错误参数 / 错误注入
+  ./test_ioctl --concurrent --threads 8         # 并发(触发 lockdep / 竞态)
+  # 资源记账前后对比(按实际节点替换)
+  cat "$ACCOUNT_NODE" | grep -iE "used|count"
+  # kmemleak 扫描(若开启)
+  echo scan > /sys/kernel/debug/kmemleak; cat /sys/kernel/debug/kmemleak
+  rmmod "$MODULE"
+  # 崩溃/告警采集
+  dmesg | grep -iE "lockdep|possible circular|KASAN|KFENCE|BUG:|WARNING:|Oops|GPF"
+done
+```
+
+### 4.4 判定标准(任一命中即 FAIL)
+- dmesg 出现 `possible circular locking dependency` / lockdep splat
+- `KASAN` / `KFENCE` / `BUG:` / `Oops:` / `general protection fault`
+- `WARNING:`(需甄别是否 pre-existing,维护已知无害告警白名单)
+- 资源记账前后不一致(delta != 0)
+- kmemleak 报未释放对象
+- 驱动 load/unload 失败、设备节点缺失
+
+### 4.5 观测点命令速查
+```bash
+ls -l /dev/<device>*                       # 设备节点
+dmesg | tail -50                          # 加载日志
+cat "$ACCOUNT_NODE"                       # 资源记账
+echo scan > /sys/kernel/debug/kmemleak    # kmemleak 扫描
+cat /proc/slabinfo | grep <cache>         # slab 泄漏
+dmesg | grep -iE "Oops|BUG:|general protection|KASAN|KFENCE|WARNING:|Call Trace"
+```
+
+---
+
+## 5. 工作流 SOP
+
+```
+改代码
+  │
+  ├─▶ Level 1 静态(preflight.sh)── 不通过 → 修
+  │
+  ├─▶ Level 2 fake-GPU 动态冒烟 ── 不通过 → 修
+  │
+  ├─▶ 输出报告(§5.1)
+  │
+  └─▶ 提交 → 内网完整 QEMU / 真机复核(硬件相关部分)
+```
+
+### 5.1 报告模板(每次 patch 必填)
+```
+## Patch:<标题>
+### 变更摘要
+### 不变量证明表
+| 类别 | 涉及站点 | 证明 |
+|---|---|---|
+| 锁序 | file.c:xxx | ... |
+| 引用计数 | ... | ... |
+| 生命周期 | ... | ... |
+### 调用图 / 并发角色
+- 调用者 / 被调用者:
+- 并发角色(process/softirq/workqueue/timer/IRQ/mmu_notifier/fault):
+- happens-before / 同步原语:
+### Level 1 输出(贴真实命令输出)
+### Level 2 输出(lockdep / KASAN / kmemleak / 资源 delta / dmesg 摘要)
+### 残余风险(fake-GPU 覆盖不到的部分)
+```
+
+### 5.2 反馈回流(复利最高)
+内网完整 QEMU 每发现一个 bug → 立刻固化为:
+1. 一条静态规则(semgrep / coccinelle / 专项脚本);
+2. 一条不变量清单条目;
+3. 一个最小回归用例。
+下次外网 AI 提交前自动跑,防止同类问题复发。
+
+---
+
+## 6. 边界与假阴性防范
+
+| 风险 | 防范 |
+|---|---|
+| fake-GPU stub 掉被测函数 | 核对 `.ko` 走的是同一套核心状态机/记账路径 |
+| 没开 lockdep/KASAN/kmemleak | 强制内核配置检查(§4.1),启动日志确认生效 |
+| harness 没覆盖并发/teardown/错误路径 | 至少覆盖:正常 ioctl + 错误参数 + 多线程 + 反复 load/unload + 错误注入 |
+| 把 pre-existing WARNING 当新 bug | 维护已知无关告警白名单 |
+| 以为 fake-GPU 过了就万事大吉 | 明确:硬件时序 / 真实 page fault / 设备特有行为仍需内网完整 QEMU |
+
+---
+
+## 7. 附录:提交前检查清单
+
+- [ ] 编译 0 error / 0 warning
+- [ ] sparse / smatch / semgrep 无新增告警
+- [ ] 各类不变量(锁序/refcount/生命周期/teardown/错误路径/资源/边界)有站点枚举 + 证明
+- [ ] 全调用图 + 并发角色已列出
+- [ ] fake-GPU:lockdep 无 splat、KASAN/KFENCE 无报错、kmemleak 无泄漏、资源 delta=0、load/unload 循环通过
+- [ ] 报告已按 §5.1 模板填写并附真实命令输出
+- [ ] 残余风险(fake-GPU 覆盖不到)已显式声明
