@@ -1,0 +1,12 @@
+# 行尾符规则随仓库走，不依赖各台电脑的 git 配置
+# 文本文件：入库统一 LF
+* text=auto
+# Windows 脚本保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# 文档与 shell 脚本固定 LF
+*.md text eol=lf
+*.sh text eol=lf
+# 二进制：禁止任何转换
+*.tgz binary
+*.part binary
